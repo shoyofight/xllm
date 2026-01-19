@@ -716,7 +716,7 @@ void PDOOCScheduler::decode_send_pull_signal() {
     VLOG(1) << "Selected prefill instance: " << selected_prefill_instance;
 
     // Build a stub
-    proto::DisaggPDService_Stub* stub =
+    std::shared_ptr<proto::DisaggPDService_Stub> stub =
         create_rpc_channel(selected_prefill_instance);
     if (!stub) {
       LOG(ERROR) << "Failed to create RPC channel to prefill instance: "
@@ -794,7 +794,7 @@ void PDOOCScheduler::dispatch_requests() {
     std::vector<std::shared_ptr<Request>> requests;
     requests.emplace_back(request);
     std::string selected_instance = "";
-    proto::DisaggPDService_Stub* stub = nullptr;
+    std::shared_ptr<proto::DisaggPDService_Stub> stub = nullptr;
     if (!request->state().decode_address.empty() && requests.size() == 1) {
       selected_instance = request->state().decode_address;
       stub = create_rpc_channel(request->state().decode_address);
@@ -971,7 +971,7 @@ void PDOOCScheduler::prefill_send_first_generation() {
       }
 
       // send first gens to remote instance
-      proto::DisaggPDService_Stub* stub = nullptr;
+      std::shared_ptr<proto::DisaggPDService_Stub> stub = nullptr;
       {
         std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
         // now we only support one request once.
@@ -1015,7 +1015,8 @@ bool PDOOCScheduler::decode_schedule(std::shared_ptr<Request>& request,
   CHECK(request != nullptr);
   CHECK(!request->sequences().empty());
 
-  proto::DisaggPDService_Stub* stub = create_rpc_channel(prefill_instance_name);
+  std::shared_ptr<proto::DisaggPDService_Stub> stub =
+      create_rpc_channel(prefill_instance_name);
   if (!stub) {
     LOG(ERROR) << "Failed to create rpc channel for prefill instance: "
                << prefill_instance_name;
@@ -1233,7 +1234,8 @@ void PDOOCScheduler::dispatch_offline_requests() {
     }
 
     // Create a RPC stub with the target decoding instance
-    proto::DisaggPDService_Stub* stub = create_rpc_channel(target_instance);
+    std::shared_ptr<proto::DisaggPDService_Stub> stub =
+        create_rpc_channel(target_instance);
     if (!stub) {
       LOG(ERROR) << "Failed to create RPC channel to target instance: "
                  << target_instance;
@@ -1413,7 +1415,8 @@ void PDOOCScheduler::prefill_send_multi_generations() {
       }
 
       // send multi generations to remote instance
-      proto::DisaggPDService_Stub* stub = create_rpc_channel(target_instance);
+      std::shared_ptr<proto::DisaggPDService_Stub> stub =
+          create_rpc_channel(target_instance);
       if (!stub) {
         LOG(ERROR) << "Failed to create RPC channel to target instance: "
                    << target_instance;
@@ -1519,6 +1522,13 @@ void PDOOCScheduler::build_disagg_requests(
   reqs.mutable_cluster_infos()->mutable_ports()->Add(ports.begin(),
                                                      ports.end());
   reqs.mutable_cluster_infos()->set_dp_size(options_.dp_size());
+}
+
+bool PDOOCScheduler::clear_connection_to_instance(
+    const std::vector<std::string>& instance_names) {
+  LOG(INFO) << "Have not accomplished clear_connection_to_instance function "
+               "for PDOOCScheduler";
+  return true;
 }
 
 }  // namespace xllm

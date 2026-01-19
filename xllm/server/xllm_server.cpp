@@ -44,7 +44,9 @@ bool XllmServer::start(std::unique_ptr<APIService> service) {
                           "get_cache_info => GetCacheInfo,"
                           "link_cluster => LinkCluster,"
                           "unlink_cluster => UnlinkCluster,"
-                          "v2/repository/index => ModelVersionsHttp,") != 0) {
+                          "v2/repository/index => ModelVersionsHttp,"
+                          "instance_removed => ClearConnectionToInstance") !=
+      0) {
     LOG(ERROR) << "Fail to add api service";
     return false;
   }

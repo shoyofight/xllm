@@ -204,9 +204,10 @@ bool DisaggPDScheduler::check_remote_instance_info(
   return true;
 }
 
-proto::DisaggPDService_Stub* DisaggPDScheduler::create_rpc_channel(
-    const std::string& instance_name) {
-  std::lock_guard<std::mutex> lock(instance_channel_map_mutex_);
+std::shared_ptr<proto::DisaggPDService_Stub>
+DisaggPDScheduler::create_rpc_channel(const std::string& instance_name) {
+  std::scoped_lock lock(instance_channel_map_mutex_,
+                        remote_instances_info_mutex_);
   auto it = instance_channel_map_.find(instance_name);
   if (it == instance_channel_map_.end()) {
     LOG(WARNING) << "Failed to find channel to instance: " << instance_name
@@ -223,18 +224,32 @@ proto::DisaggPDService_Stub* DisaggPDScheduler::create_rpc_channel(
     options.timeout_ms = FLAGS_rpc_channel_timeout_ms;
     options.max_retry = 3;
     std::string load_balancer = "";
-    if (channel->Init(remote_instances_info_[instance_name].rpc_address.c_str(),
+
+    auto it = remote_instances_info_.find(instance_name);
+    if (it == remote_instances_info_.end()) {
+      LOG(ERROR) << "Instance info not found for name: " << instance_name;
+      delete channel;
+      return nullptr;
+    }
+    if (channel->Init(it->second.rpc_address.c_str(),
                       load_balancer.c_str(),
                       &options) != 0) {
-      LOG(ERROR) << "Fail to initialize channel for "
-                 << remote_instances_info_[instance_name].rpc_address;
-      remote_instances_info_.erase(instance_name);
+      LOG(ERROR) << "Fail to initialize channel for " << it->second.rpc_address;
+      remote_instances_info_.erase(it);
       delete channel;
       return nullptr;
     }
     // req_to_channel_map_[request.request_id] = channel;
-    proto::DisaggPDService_Stub* stub =
-        new proto::DisaggPDService_Stub(channel);
+
+    std::shared_ptr<proto::DisaggPDService_Stub> stub(
+        new proto::DisaggPDService_Stub(channel),
+        [channel](proto::DisaggPDService_Stub* s) {
+          delete s;
+          if (channel) {
+            delete channel;
+          }
+        });
+
     instance_channel_map_[instance_name] = stub;
     return stub;
   }
@@ -301,7 +316,7 @@ void DisaggPDScheduler::dispatch_requests() {
     std::vector<std::shared_ptr<Request>> requests;
     requests.emplace_back(request);
     std::string selected_instance = "";
-    proto::DisaggPDService_Stub* stub = nullptr;
+    std::shared_ptr<proto::DisaggPDService_Stub> stub = nullptr;
     if (!request->state().decode_address.empty() && requests.size() == 1) {
       selected_instance = request->state().decode_address;
       stub = create_rpc_channel(request->state().decode_address);
@@ -347,6 +362,13 @@ void DisaggPDScheduler::dispatch_requests() {
       }
     }
 
+    {
+      std::lock_guard<std::mutex> lock(remote_instance_request_ids_map_mutex_);
+      for (auto& req : requests) {
+        remote_instance_request_ids_map_[selected_instance].insert(
+            req->request_id());
+      }
+    }
     // TODO: send the request to the selected D instance
     // Send 'DisaggRequests' and recv 'DisaggResponses'
     xllm::proto::DisaggRequests reqs;
@@ -425,10 +447,11 @@ void DisaggPDScheduler::dispatch_requests() {
     // TODO: sync rpc here currently
     brpc::Controller cntl;
     stub->AddNewRequests(&cntl, &reqs, &resps, nullptr);
-    // TODO: error handler
-    // if (rpc failed) {
-    //  // push all request back to prefill_request_queue_
-    //}
+
+    if (cntl.Failed()) {
+      LOG(WARNING) << "A prefill instance AddNewRequests failed, error: "
+                   << cntl.ErrorText();
+    }
 
     // check reqs which can not dispatch to D instance,
     // and push back to prefill_request_queue_
@@ -449,6 +472,18 @@ void DisaggPDScheduler::dispatch_requests() {
         }
 
       } else {
+        auto instance_info_copy = InstanceInfo();
+        {
+          std::lock_guard<std::mutex> lock(remote_instances_info_mutex_);
+          auto it = remote_instances_info_.find(selected_instance);
+          if (it != remote_instances_info_.end()) {
+            instance_info_copy = it->second;
+          } else {
+            LOG(ERROR) << "Remote instance info not found for: "
+                       << selected_instance;
+            continue;
+          }
+        }
         for (auto& sequence : requests[i]->sequences()) {
           TransferKVInfo info;
           info.request_id = requests[i]->request_id();
@@ -456,8 +491,7 @@ void DisaggPDScheduler::dispatch_requests() {
             info.remote_blocks_ids.emplace_back(bid);
           }
           info.dp_rank = resps.resps()[i].dp_rank();
-          // TODO: remote_instances_info_ is not multi-thread safe.
-          info.remote_instance_info = remote_instances_info_[selected_instance];
+          info.remote_instance_info = instance_info_copy;
           sequence->kv_state().set_transfer_kv_info(std::move(info));
         }
 
@@ -556,23 +590,36 @@ void DisaggPDScheduler::prefill_send_first_generation() {
       }
 
       // send first gens to remote instance
-      proto::DisaggPDService_Stub* stub = nullptr;
+      std::shared_ptr<proto::DisaggPDService_Stub> stub = nullptr;
       {
         std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
         // now we only support one request once.
-        stub = req_to_channel_map_[request->request_id()];
+        auto it = req_to_channel_map_.find(request->request_id());
+        if (it == req_to_channel_map_.end()) {
+          LOG(WARNING) << "Failed to find stub for request_id: "
+                       << request->request_id()
+                       << ". It implies the channel might have been cleared.";
+        } else {
+          stub = it->second;
+        }
+      }
+      if (stub == nullptr) {
+        continue;
       }
 
       // TODO: Async call later
       proto::Status resp;
       brpc::Controller cntl;
       stub->FirstGeneration(&cntl, &gens, &resp, nullptr);
+
+      if (cntl.Failed()) {
+        LOG(WARNING)
+            << "A prefill instance sends FirstGeneration failed, error: "
+            << cntl.ErrorText();
+      }
+
       if (options_.enable_decode_response_to_service() || cntl.Failed() ||
           !resp.ok()) {
-        if (cntl.Failed() || !resp.ok()) {
-          LOG(ERROR) << "Failed to send first generation, " << cntl.ErrorText()
-                     << ", staus: " << resp.ok();
-        }
         {
           std::lock_guard<std::mutex> lock(remote_requests_map_mutex_);
           remote_requests_map_.erase(request->request_id());
@@ -582,6 +629,16 @@ void DisaggPDScheduler::prefill_send_first_generation() {
           std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
           req_to_channel_map_.erase(request->request_id());
         }
+        {
+          std::lock_guard<std::mutex> lock(
+              remote_instance_request_ids_map_mutex_);
+          for (auto& pair : remote_instance_request_ids_map_) {
+            if (pair.second.erase(request->request_id()) > 0) {
+              break;
+            }
+          }
+        }
+
         kv_cache_manager_->deallocate(request.get());
       } else {
         // release the memory for other requests.
@@ -631,6 +688,15 @@ bool DisaggPDScheduler::prefill_recv_generation(const RequestOutput& output) {
             std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
             req_to_channel_map_.erase(output.request_id);
           }
+          {
+            std::lock_guard<std::mutex> lock(
+                remote_instance_request_ids_map_mutex_);
+            for (auto& pair : remote_instance_request_ids_map_) {
+              if (pair.second.erase(output.request_id) > 0) {
+                break;
+              }
+            }
+          }
         }
       });
 
@@ -644,7 +710,8 @@ bool DisaggPDScheduler::decode_schedule(
   CHECK(request != nullptr);
   CHECK(!request->sequences().empty());
 
-  proto::DisaggPDService_Stub* stub = create_rpc_channel(prefill_instance_name);
+  std::shared_ptr<proto::DisaggPDService_Stub> stub =
+      create_rpc_channel(prefill_instance_name);
   if (!stub) {
     LOG(ERROR) << "Failed to create rpc channel for prefill instance: "
                << prefill_instance_name;
@@ -677,6 +744,12 @@ bool DisaggPDScheduler::decode_schedule(
     }
   }
 
+  {
+    std::lock_guard<std::mutex> lock(remote_instance_request_ids_map_mutex_);
+    remote_instance_request_ids_map_[request->state().prefill_address].insert(
+        request->request_id());
+  }
+
   return true;
 }
 
@@ -706,6 +779,17 @@ bool DisaggPDScheduler::decode_recv_first_generation(
     }
     request = it->second;
     received_request_map_.erase(it);
+  }
+
+  // if enable_decode_response_to_service, we should no longer keep the
+  // connection map to the prefill instance.
+  {
+    std::lock_guard<std::mutex> lock(remote_instance_request_ids_map_mutex_);
+    for (auto& pair : remote_instance_request_ids_map_) {
+      if (pair.second.erase(req_id) > 0) {
+        break;
+      }
+    }
   }
 
   Token first_token(token_id);
@@ -775,6 +859,12 @@ bool DisaggPDScheduler::decode_send_stream_generation(
               received_request_output_thread_map_.erase(output.request_id);
             }
           }
+          {
+            std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
+            if (output.finished) {
+              req_to_channel_map_.erase(output.request_id);
+            }
+          }
         });
     return true;
   }
@@ -791,13 +881,15 @@ bool DisaggPDScheduler::decode_send_stream_generation(
     request_thread_idx = it->second;
   }
 
-  proto::DisaggPDService_Stub* stub = nullptr;
+  std::shared_ptr<proto::DisaggPDService_Stub> stub = nullptr;
   {
     std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
     stub = req_to_channel_map_[output.request_id];
   }
   if (!stub) {
-    LOG(ERROR) << "Can not connect to remote prefill server.";
+    LOG(ERROR) << "Can not connect to remote prefill server in "
+                  "decode_send_stream_generation, request is "
+               << output.request_id;
     return false;
   }
 
@@ -879,13 +971,31 @@ bool DisaggPDScheduler::decode_send_stream_generation(
     proto::Status resp;
     brpc::Controller cntl;
     stub->Generation(&cntl, &req, &resp, nullptr);
-    // TODO: error handler
+
+    if (cntl.Failed()) {
+      LOG(WARNING) << "A decode instance sends Generation failed, error: "
+                   << cntl.ErrorText();
+    }
 
     // TODO: handle resp status
-
     if (output.finished) {
-      std::lock_guard<std::mutex> lock(received_request_map_mutex_);
-      received_request_output_thread_map_.erase(output.request_id);
+      {
+        std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+        received_request_output_thread_map_.erase(output.request_id);
+      }
+      {
+        std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
+        req_to_channel_map_.erase(output.request_id);
+      }
+      {
+        std::lock_guard<std::mutex> lock(
+            remote_instance_request_ids_map_mutex_);
+        for (auto& pair : remote_instance_request_ids_map_) {
+          if (pair.second.erase(output.request_id) > 0) {
+            break;
+          }
+        }
+      }
     }
   });
 
@@ -905,10 +1015,12 @@ std::vector<bool> DisaggPDScheduler::decode_send_stream_generations(
           // TODO: error handler
           // TODO: handle resp status
           {
-            std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+            std::scoped_lock lock(received_request_map_mutex_,
+                                  req_to_channel_map_mutex_);
             for (auto& output : outputs) {
               if (output.finished) {
                 received_request_output_thread_map_.erase(output.request_id);
+                req_to_channel_map_.erase(output.request_id);
               }
             }
           }
@@ -919,21 +1031,24 @@ std::vector<bool> DisaggPDScheduler::decode_send_stream_generations(
   // 2. response to prefill instance
   // find all prefill stubs
   // record the indexes for each prefill stub
-  std::unordered_map<proto::DisaggPDService_Stub*, std::vector<RequestOutput>>
+  std::unordered_map<std::shared_ptr<proto::DisaggPDService_Stub>,
+                     std::vector<RequestOutput>>
       per_outputs;
-  std::unordered_map<proto::DisaggPDService_Stub*, std::vector<int>>
+  std::unordered_map<std::shared_ptr<proto::DisaggPDService_Stub>,
+                     std::vector<int>>
       per_outputs_idx;
   {
     std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
     for (size_t i = 0; i < outputs.size(); ++i) {
       auto it = req_to_channel_map_.find(outputs[i].request_id);
       if (it == req_to_channel_map_.end()) {
-        LOG(ERROR) << "Can not connect to remote prefill server, request is "
+        LOG(ERROR) << "Can not connect to remote prefill server in "
+                      "decode_send_stream_generations, request is "
                    << outputs[i].request_id;
         send_status[i] = false;
         continue;
       }
-      proto::DisaggPDService_Stub* req_stub = it->second;
+      std::shared_ptr<proto::DisaggPDService_Stub> req_stub = it->second;
       if (per_outputs.find(req_stub) == per_outputs.end()) {
         std::vector<RequestOutput> o;
         o.emplace_back(outputs[i]);
@@ -1049,15 +1164,26 @@ std::vector<bool> DisaggPDScheduler::decode_send_stream_generations(
       proto::StatusSet resp;
       brpc::Controller cntl;
       stub->Generations(&cntl, &gens, &resp, nullptr);
-      // TODO: error handler
+
+      if (cntl.Failed()) {
+        LOG(WARNING) << "A decode instance sends Generations failed, error: "
+                     << cntl.ErrorText();
+      }
 
       // TODO: handle resp status
-
       {
-        std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+        std::scoped_lock lock(received_request_map_mutex_,
+                              remote_instance_request_ids_map_mutex_,
+                              req_to_channel_map_mutex_);
         for (auto& output : outputs) {
           if (output.finished) {
             received_request_output_thread_map_.erase(output.request_id);
+            req_to_channel_map_.erase(output.request_id);
+            for (auto& pair : remote_instance_request_ids_map_) {
+              if (pair.second.erase(output.request_id) > 0) {
+                break;
+              }
+            }
           }
         }
       }
@@ -1123,8 +1249,156 @@ bool DisaggPDScheduler::link_instance(
     LOG(ERROR) << "Link cluster failed!";
     return false;
   }
+
+  {
+    std::stringstream ss;
+    ss << "Link Instance Request [" << instance_name << "] dp_size=" << dp_size
+       << "\n";
+
+    // 定义 lambda 方便打印 vector
+    auto log_vec = [&](const std::string& name, const auto& vec) {
+      ss << name << " (size " << vec.size() << "): [";
+      for (size_t i = 0; i < vec.size(); ++i) {
+        ss << (i > 0 ? ", " : "") << vec[i];
+      }
+      ss << "]\n";
+    };
+
+    log_vec("cluster_ids", cluster_ids);
+    log_vec("addrs", addrs);
+    log_vec("device_ips", device_ips);
+    log_vec("ports", ports);
+
+    LOG(INFO) << ss.str();
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(instance_conn_params_map_mutex_);
+    instance_conn_params_map_[instance_name] = {
+        cluster_ids, addrs, device_ips, ports, dp_size};
+  }
   linked_instance_.emplace(instance_name);
   return true;
+}
+
+bool DisaggPDScheduler::unlink_instance(
+    const std::vector<uint64_t>& cluster_ids,
+    const std::vector<std::string>& addrs,
+    const std::vector<std::string>& device_ips,
+    const std::vector<uint16_t>& ports,
+    const int32_t dp_size) {
+  if (!engine_->unlink_cluster(
+          cluster_ids, addrs, device_ips, ports, dp_size)) {
+    LOG(ERROR) << "Unlink cluster failed!";
+    return false;
+  }
+  return true;
+}
+
+bool DisaggPDScheduler::clear_connection_to_instance(
+    const std::vector<std::string>& instance_names) {
+  LOG(ERROR) << "有吗clear_connection_to_instance";
+  bool all_success = true;
+
+  for (const auto& instance_name : instance_names) {
+    if (instance_info_.type == "PREFILL") {
+      LOG(ERROR) << "有吗PREFILL";
+      std::scoped_lock lock(remote_requests_map_mutex_,
+                            req_to_channel_map_mutex_,
+                            remote_instance_request_ids_map_mutex_);
+      auto it_inst = remote_instance_request_ids_map_.find(instance_name);
+      if (it_inst != remote_instance_request_ids_map_.end()) {
+        LOG(ERROR) << "有吗PREFILL remote_instance_request_ids_map_";
+        const auto& related_request_ids = it_inst->second;
+
+        for (const auto& req_id : related_request_ids) {
+          LOG(ERROR) << "有吗PREFILL related_request_ids";
+          req_to_channel_map_.erase(req_id);
+          remote_requests_output_thread_map_.erase(req_id);
+          remote_requests_map_.erase(req_id);
+        }
+
+        remote_instance_request_ids_map_.erase(it_inst);
+      }
+    }
+
+    else if (instance_info_.type == "DECODE") {
+      LOG(ERROR) << "有吗DECODE";
+      {
+        std::scoped_lock lock(received_request_map_mutex_,
+                              req_to_channel_map_mutex_,
+                              remote_instance_request_ids_map_mutex_);
+        auto it_inst = remote_instance_request_ids_map_.find(instance_name);
+        if (it_inst != remote_instance_request_ids_map_.end()) {
+          LOG(ERROR) << "有吗DECODE remote_instance_request_ids_map_";
+          const auto& related_request_ids = it_inst->second;
+
+          for (const auto& req_id : related_request_ids) {
+            LOG(ERROR) << "有吗DECODE related_request_ids";
+            req_to_channel_map_.erase(req_id);
+            received_request_output_thread_map_.erase(req_id);
+            received_request_map_.erase(req_id);
+          }
+
+          remote_instance_request_ids_map_.erase(it_inst);
+        }
+      }
+
+      // unlink instance
+      InstanceConnectionParams params;
+      bool has_params = false;
+      {
+        std::lock_guard<std::mutex> lock(instance_conn_params_map_mutex_);
+        auto it = instance_conn_params_map_.find(instance_name);
+        if (it != instance_conn_params_map_.end()) {
+          LOG(ERROR) << "有吗DECODE instance_conn_params_map_";
+          params = it->second;
+          has_params = true;
+          instance_conn_params_map_.erase(it);
+        }
+      }
+      if (has_params) {
+        LOG(ERROR) << "有吗DECODE has_params";
+
+        if (!unlink_instance(params.cluster_ids,
+                             params.addrs,
+                             params.device_ips,
+                             params.ports,
+                             params.dp_size)) {
+          LOG(ERROR) << "Unlink instance failed, instance name : "
+                     << instance_name;
+          all_success = false;
+        }
+      }
+    }
+
+    else {
+      LOG(ERROR) << "Unknown instance type: " << instance_info_.type;
+      all_success = false;
+    }
+
+    // remove rpc channel and stub for both prefill and decode instances
+    {
+      std::lock_guard<std::mutex> lock(instance_channel_map_mutex_);
+      auto it = instance_channel_map_.find(instance_name);
+      if (it != instance_channel_map_.end()) {
+        LOG(ERROR) << "有吗instance_channel_map_";
+        std::shared_ptr<proto::DisaggPDService_Stub> stub = it->second;
+
+        // erase remote_prefill_thread_map_
+        remote_prefill_thread_map_.erase(stub);
+        instance_channel_map_.erase(it);
+        LOG(INFO) << "Successfully removed RPC channel and stub for instance: "
+                  << instance_name;
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(remote_instances_info_mutex_);
+      remote_instances_info_.erase(instance_name);
+    }
+  }
+
+  return all_success;
 }
 
 }  // namespace xllm

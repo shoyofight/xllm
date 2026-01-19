@@ -55,6 +55,7 @@ struct RequestState final {
                const OutputFunc& output_func,
                const OutputsFunc& outputs_func,
                const std::string& decode_address = "",
+               const std::string& prefill_address = "",
                std::optional<Call*> call = std::nullopt);
 
   RequestState(const std::string& prompt,
@@ -72,7 +73,8 @@ struct RequestState final {
                bool enable_schedule_overlap,
                const OutputFunc& output_func,
                const OutputsFunc& outputs_func,
-               const std::string& decode_address = "");
+               const std::string& decode_address = "",
+               const std::string& prefill_address = "");
 
   RequestState(const std::string& prompt,
                const std::vector<int32_t>& prompt_tokens,
@@ -89,7 +91,8 @@ struct RequestState final {
                bool enable_schedule_overlap,
                const OutputFunc& output_func,
                const OutputsFunc& outputs_func,
-               const std::string& decode_address = "");
+               const std::string& decode_address = "",
+               const std::string& prefill_address = "");
 
   // for profiling run, only provide prompt tokens
   RequestState(const std::vector<int32_t>& prompt_tokens);
@@ -126,6 +129,9 @@ struct RequestState final {
 
   // decode address.
   std::string decode_address;
+
+  // prefill address
+  std::string prefill_address;
 
   torch::Tensor input_embedding;
 

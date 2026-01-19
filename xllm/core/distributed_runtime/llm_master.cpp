@@ -411,6 +411,7 @@ std::shared_ptr<Request> LLMMaster::generate_request(
                          callback,
                          nullptr,
                          sp.decode_address,
+                         sp.prefill_address,
                          call);
 
   auto request = std::make_shared<Request>(sp.request_id,
@@ -474,6 +475,11 @@ bool LLMMaster::unlink_cluster(const std::vector<uint64_t>& cluster_ids,
                                const int32_t dp_size) {
   return engine_->unlink_cluster(
       cluster_ids, addrs, device_ips, ports, dp_size);
+}
+
+bool LLMMaster::clear_connection_to_instance(
+    const std::vector<std::string>& instance_names) {
+  return scheduler_->clear_connection_to_instance(instance_names);
 }
 
 LLMAssistantMaster::LLMAssistantMaster(const Options& options)

@@ -203,6 +203,7 @@ bool LlmDataDistTransfer::unlink_cluster(const uint64_t& cluster_id,
                                          const std::string& remote_ip,
                                          const uint16_t remote_port,
                                          bool force_flag) {
+  force_flag = true;  // force unlink always
   std::vector<llm_datadist::Status> rets;
   std::vector<ClusterInfo> clusters;
   ClusterInfo cluster_info =

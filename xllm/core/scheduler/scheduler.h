@@ -54,6 +54,11 @@ class Scheduler : public SchedulerBase {
                                    std::vector<int64_t>& tbt) = 0;
 
   virtual const InstanceInfo& get_instance_info() = 0;
+
+  virtual bool clear_connection_to_instance(
+      const std::vector<std::string>& instance_names) {
+    return false;
+  }
 };
 
 }  // namespace xllm

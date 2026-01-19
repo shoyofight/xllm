@@ -134,8 +134,8 @@ std::optional<ForwardOutput> LLMWorkerImpl::step(const ForwardInput& input) {
           folly::collectAll(futures).within(std::chrono::seconds(60)).get();
       for (const auto& result : results) {
         if (!result.value()) {
-          LOG(ERROR) << "kv_cache_transfer_ failed";
-          return std::nullopt;
+          LOG(ERROR) << "kv_cache_transfer_ request gameover";
+          // return std::nullopt;
         }
       }
     }
@@ -188,8 +188,8 @@ std::optional<ForwardOutput> LLMWorkerImpl::step(const ForwardInput& input) {
         folly::collectAll(futures).within(std::chrono::seconds(60)).get();
     for (const auto& result : results) {
       if (!result.value()) {
-        LOG(ERROR) << "kv_cache_transfer_ failed";
-        return std::nullopt;
+        LOG(ERROR) << "kv_cache_transfer_ request gameover";
+        // return std::nullopt;
       }
     }
   }

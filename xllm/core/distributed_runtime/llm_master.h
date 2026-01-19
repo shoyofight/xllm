@@ -90,6 +90,9 @@ class LLMMaster : public Master {
                       const std::vector<uint16_t>& ports,
                       const int32_t dp_size);
 
+  bool clear_connection_to_instance(
+      const std::vector<std::string>& instance_names);
+
  private:
   std::shared_ptr<Request> generate_request(
       std::string prompt,

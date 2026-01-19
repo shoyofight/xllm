@@ -632,6 +632,7 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
     }
 
     request_params.decode_address = rpc_request.routing().decode_name();
+    request_params.prefill_address = rpc_request.routing().prefill_name();
   }
 
   is_force_reasoning_ = get_enable_thinking_from_request(

@@ -57,6 +57,11 @@ class Master {
     return false;
   }
 
+  virtual bool clear_connection_to_instance(
+      const std::vector<std::string>& instance_names) {
+    return false;
+  }
+
   RateLimiter* get_rate_limiter() { return &rate_limiter_; }
 
  protected:

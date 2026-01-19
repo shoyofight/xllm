@@ -96,6 +96,15 @@ class DisaggPDScheduler : public ContinuousScheduler {
                      const std::vector<uint16_t>& ports,
                      const int32_t dp_size);
 
+  bool unlink_instance(const std::vector<uint64_t>& cluster_ids,
+                       const std::vector<std::string>& addrs,
+                       const std::vector<std::string>& device_ips,
+                       const std::vector<uint16_t>& ports,
+                       const int32_t dp_size);
+
+  bool clear_connection_to_instance(
+      const std::vector<std::string>& instance_names) override;
+
  protected:
   // Pre-execute prefill requests of different lengths at startup and obtain the
   // corresponding TTFT for calculating the estimated TTFT of requests.
@@ -108,7 +117,7 @@ class DisaggPDScheduler : public ContinuousScheduler {
 
   // create rpc channel to remote instance,
   // we can get remote instance info from master service.
-  proto::DisaggPDService_Stub* create_rpc_channel(
+  std::shared_ptr<proto::DisaggPDService_Stub> create_rpc_channel(
       const std::string& instance_name);
 
   virtual void start_rpc_server();
@@ -126,18 +135,23 @@ class DisaggPDScheduler : public ContinuousScheduler {
 
   // remote instance name(ID) -> instance info
   std::unordered_map<std::string, InstanceInfo> remote_instances_info_;
+  std::mutex remote_instances_info_mutex_;
 
   // rpc server for prefill/decode instance
   std::unique_ptr<std::thread> rpc_server_thread_;
 
   // request_id -> brpc channel
   // brpc channel is connected to remote instance rpc server
-  std::unordered_map<std::string, proto::DisaggPDService_Stub*>
+  std::unordered_map<std::string, std::shared_ptr<proto::DisaggPDService_Stub>>
       req_to_channel_map_;
-  std::unordered_map<std::string, proto::DisaggPDService_Stub*>
+  std::unordered_map<std::string, std::shared_ptr<proto::DisaggPDService_Stub>>
       instance_channel_map_;
   std::mutex req_to_channel_map_mutex_;
   std::mutex instance_channel_map_mutex_;
+
+  std::unordered_map<std::string, std::unordered_set<std::string>>
+      remote_instance_request_ids_map_;
+  std::mutex remote_instance_request_ids_map_mutex_;
 
   XServiceClient* xservice_client_;
 
@@ -189,7 +203,7 @@ class DisaggPDScheduler : public ContinuousScheduler {
   // for decode batch response, each prefill instance will allocate a thread to
   // handle response. the requests from the same prefill will be handled in one
   // thread.
-  std::unordered_map<proto::DisaggPDService_Stub*, size_t>
+  std::unordered_map<std::shared_ptr<proto::DisaggPDService_Stub>, size_t>
       remote_prefill_thread_map_;
   size_t next_prefill_thread_idx_ = 0;
 
@@ -203,6 +217,17 @@ class DisaggPDScheduler : public ContinuousScheduler {
   std::set<std::string> linked_instance_;
 
   std::string server_name_;
+
+  struct InstanceConnectionParams {
+    std::vector<uint64_t> cluster_ids;
+    std::vector<std::string> addrs;
+    std::vector<std::string> device_ips;
+    std::vector<uint16_t> ports;
+    int32_t dp_size;
+  };
+  std::unordered_map<std::string, InstanceConnectionParams>
+      instance_conn_params_map_;
+  std::mutex instance_conn_params_map_mutex_;
 };
 
 }  // namespace xllm

@@ -110,6 +110,9 @@ class PDOOCScheduler : public DisaggPDScheduler {
       size_t& num_online_decode_preempt_offline_requests,
       std::unique_ptr<DecodePriorityQueue>& running_queue) override;
 
+  bool clear_connection_to_instance(
+      const std::vector<std::string>& instance_names) override;
+
  private:
   void handle_prefill_interruption();
 

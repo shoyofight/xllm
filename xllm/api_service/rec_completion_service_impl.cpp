@@ -164,6 +164,7 @@ void RecCompletionServiceImpl::process_async_impl(
     }
 
     request_params.decode_address = rpc_request.routing().decode_name();
+    request_params.prefill_address = rpc_request.routing().prefill_name();
   }
 
   const auto& rpc_request_ref = call->request();
